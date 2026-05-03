@@ -16,7 +16,6 @@ admin.initializeApp({
 
 const db = admin.firestore()
 
-// Middleware admin
 async function requireAdmin(req, res, next) {
   const token = req.headers.authorization?.replace('Bearer ', '')
   if (!token) return res.status(401).json({ error: 'Token ausente' })
@@ -33,7 +32,6 @@ async function requireAdmin(req, res, next) {
   }
 }
 
-// Busca tokens FCM de jogadores
 async function getTokensForUsers(userIds) {
   const tokens = []
   for (const uid of userIds) {
@@ -43,7 +41,6 @@ async function getTokensForUsers(userIds) {
   return tokens
 }
 
-// Dispara notificação para tokens
 async function sendPush(tokens, title, body) {
   if (!tokens.length) return { sent: 0, failed: 0 }
   const result = await admin.messaging().sendEachForMulticast({
@@ -56,25 +53,43 @@ async function sendPush(tokens, title, body) {
   return { sent: result.successCount, failed: result.failureCount }
 }
 
-// POST /notify — admin dispara manualmente para quem não confirmou
+// POST /notify — notifica todos que NÃO estão confirmados nem na lista de espera
+// Inclui: quem recusou (declined) + quem nunca respondeu
 app.post('/notify', requireAdmin, async (req, res) => {
   try {
     const { gameId, message } = req.body
     if (!gameId) return res.status(400).json({ error: 'gameId obrigatório' })
 
+    // Busca quem está confirmado ou na lista de espera
     const attendancesSnap = await db.collection('attendances')
-      .where('game_id', '==', gameId).get()
-    const respondedIds = new Set(attendancesSnap.docs.map(d => d.data().user_id))
+      .where('game_id', '==', gameId)
+      .get()
 
-    const playersSnap = await db.collection('players').where('active', '==', true).get()
-    const pendingIds = playersSnap.docs
-      .filter(d => !respondedIds.has(d.id))
+    // Só exclui quem está confirmado ou na espera — declined e ausentes recebem notificação
+    const confirmedIds = new Set(
+      attendancesSnap.docs
+        .filter(d => ['confirmed', 'waitlist'].includes(d.data().status))
+        .map(d => d.data().user_id)
+    )
+
+    // Busca todos os jogadores ativos
+    const playersSnap = await db.collection('players')
+      .where('active', '==', true)
+      .get()
+
+    // Filtra quem não está confirmado/espera
+    const targetIds = playersSnap.docs
+      .filter(d => !confirmedIds.has(d.id))
       .map(d => d.id)
 
-    if (!pendingIds.length) return res.json({ success: true, sent: 0, message: 'Todos já responderam!' })
+    if (!targetIds.length) {
+      return res.json({ success: true, sent: 0, message: 'Todos já confirmados!' })
+    }
 
-    const tokens = await getTokensForUsers(pendingIds)
-    if (!tokens.length) return res.json({ success: true, sent: 0, message: 'Nenhum token FCM encontrado' })
+    const tokens = await getTokensForUsers(targetIds)
+    if (!tokens.length) {
+      return res.json({ success: true, sent: 0, message: 'Nenhum token FCM encontrado', targets: targetIds.length })
+    }
 
     const result = await sendPush(
       tokens,
@@ -82,16 +97,22 @@ app.post('/notify', requireAdmin, async (req, res) => {
       message || 'Você ainda não confirmou presença no jogo de quarta!'
     )
 
-    res.json({ success: true, ...result, pending: pendingIds.length })
+    res.json({
+      success: true,
+      sent: result.sent,
+      failed: result.failed,
+      targets: targetIds.length,
+      withToken: tokens.length
+    })
   } catch (e) {
     console.error(e)
     res.status(500).json({ error: 'Erro interno', details: e.message })
   }
 })
 
-// Cron interno — chamado pelo próprio servidor via setInterval
+// Cron jobs
 async function cronDia4() {
-  console.log('[CRON] Dia 4 — notificando mensalistas para pagar')
+  console.log('[CRON] Dia 4 — notificando mensalistas')
   try {
     const playersSnap = await db.collection('players')
       .where('active', '==', true)
@@ -99,11 +120,7 @@ async function cronDia4() {
       .get()
     const ids = playersSnap.docs.map(d => d.id)
     const tokens = await getTokensForUsers(ids)
-    const result = await sendPush(
-      tokens,
-      '💰 Caixinha — lembrete',
-      'Amanhã é dia 5! Não esqueça de pagar a mensalidade.'
-    )
+    const result = await sendPush(tokens, '💰 Caixinha — lembrete', 'Amanhã é dia 5! Não esqueça de pagar a mensalidade.')
     console.log(`[CRON] Dia 4 — enviado para ${result.sent} mensalistas`)
   } catch (e) {
     console.error('[CRON] Erro dia 4:', e.message)
@@ -115,57 +132,42 @@ async function cronDia5() {
   try {
     const configSnap = await db.collection('config').doc('caixinha').get()
     const quadraCost = configSnap.exists ? (configSnap.data().quadraCost ?? 910) : 910
-
     const now = new Date()
     const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-
-    // Verifica se já debitou esse mês
     const existing = await db.collection('payments')
       .where('type', '==', 'despesa')
       .where('month', '==', month)
       .get()
-
     if (!existing.empty) {
       console.log('[CRON] Dia 5 — despesa já lançada para', month)
       return
     }
-
     await db.collection('payments').add({
-      type: 'despesa',
-      amount: quadraCost,
-      month,
-      paid: true,
+      type: 'despesa', amount: quadraCost, month, paid: true,
       created_at: now.toISOString()
     })
-
-    console.log(`[CRON] Dia 5 — despesa de R$${quadraCost} lançada para ${month}`)
+    console.log(`[CRON] Dia 5 — despesa R$${quadraCost} lançada para ${month}`)
   } catch (e) {
     console.error('[CRON] Erro dia 5:', e.message)
   }
 }
 
-// Verifica a cada hora se é dia 4 ou 5
 function startCron() {
   setInterval(async () => {
     const now = new Date()
     const day = now.getDate()
     const hour = now.getHours()
-
-    // Dia 4 às 9h — aviso de pagamento
     if (day === 4 && hour === 9) await cronDia4()
-
-    // Dia 5 às 8h — debita despesa
     if (day === 5 && hour === 8) await cronDia5()
-  }, 60 * 60 * 1000) // a cada 1 hora
+  }, 60 * 60 * 1000)
 }
 
 startCron()
 
-// Health check
 app.get('/', (req, res) => res.json({ status: 'ok', service: 'ChicoFC Notifications' }))
 
 const PORT = process.env.PORT || 3000
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`)
-  console.log('Cron jobs ativos: dia 4 às 9h (aviso) e dia 5 às 8h (débito)')
+  console.log('Cron: dia 4 às 9h (aviso mensalidade) e dia 5 às 8h (débito quadra)')
 })
