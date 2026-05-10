@@ -123,6 +123,44 @@ app.post('/notify', requireAdmin, async (req, res) => {
   }
 })
 
+// POST /notify-cobranca — notifica um jogador específico (userId) ou todos os ativos
+app.post('/notify-cobranca', requireAdmin, async (req, res) => {
+  try {
+    const { userId, message } = req.body
+
+    let targetIds = []
+
+    if (userId) {
+      targetIds = [userId]
+    } else {
+      const playersSnap = await db.collection('players')
+        .where('active', '==', true)
+        .get()
+      targetIds = playersSnap.docs.map(d => d.id)
+    }
+
+    if (!targetIds.length) {
+      return res.json({ success: true, sent: 0, message: 'Nenhum jogador encontrado' })
+    }
+
+    const tokens = await getTokensForUsers(targetIds)
+    if (!tokens.length) {
+      return res.json({ success: true, sent: 0, message: 'Nenhum token FCM encontrado', targets: targetIds.length })
+    }
+
+    const result = await sendPush(
+      tokens,
+      '💰 Chico FC',
+      message || 'Você ainda tem pagamento pendente. Por favor, efetue o pagamento!'
+    )
+
+    res.json({ success: true, sent: result.sent, failed: result.failed, targets: targetIds.length, withToken: tokens.length })
+  } catch (e) {
+    console.error(e)
+    res.status(500).json({ error: 'Erro interno', details: e.message })
+  }
+})
+
 // GET /check-despesa — verifica e lança despesa do mês se necessário (pode ser chamado manualmente)
 app.get('/check-despesa', async (req, res) => {
   try {
