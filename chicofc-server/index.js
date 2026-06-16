@@ -228,6 +228,39 @@ function startCron() {
 
 startCron()
 
+// Cria jogador no Firebase Auth + Firestore com privilégios admin
+app.post('/create-player', requireAdmin, async (req, res) => {
+  const { email, password, name, player_type, role } = req.body
+  if (!email || !password || !name) return res.status(400).json({ error: 'email, password e name são obrigatórios' })
+  try {
+    let uid
+    try {
+      const userRecord = await admin.auth().createUser({ email: email.trim().toLowerCase(), password })
+      uid = userRecord.uid
+    } catch (authErr) {
+      if (authErr.code === 'auth/email-already-exists') {
+        const existing = await admin.auth().getUserByEmail(email.trim().toLowerCase())
+        uid = existing.uid
+      } else {
+        throw authErr
+      }
+    }
+    await db.collection('players').doc(uid).set({
+      name: name.trim(),
+      email: email.trim().toLowerCase(),
+      player_type: player_type || 'mensalista',
+      role: role || 'player',
+      active: true,
+      termsAccepted: false,
+      created_at: new Date().toISOString()
+    })
+    res.json({ success: true, uid })
+  } catch (e) {
+    console.error('[create-player]', e)
+    res.status(500).json({ error: e.code || e.message || 'Erro desconhecido' })
+  }
+})
+
 app.get('/', (req, res) => res.json({ status: 'ok', service: 'ChicoFC Notifications', version: '2.0' }))
 
 const PORT = process.env.PORT || 3000
